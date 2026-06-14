@@ -1,0 +1,35 @@
+# Test configuration for Thai Ticket Major Bot
+
+credentials:
+  username: "test_user@example.com"
+  password: "test_password_123"
+
+captcha:
+  service: "manual"
+
+events:
+  - url: "https://www.thaiticketmajor.com/concert/test.html"
+    sale_datetime: "2025-12-01T10:00:00"
+    ticket_count: 2
+    preferred_zones:
+      - "VIP"
+      - "A"
+    max_price: 5000
+
+behavior:
+  headless: false
+  stealth_mode: true
+  human_like_delay_min: 500
+  human_like_delay_max: 2000
+  max_queue_wait: 1800
+  screenshot_on_step: true
+  screenshot_dir: "data/screenshots"
+  save_cookies: true
+  cookies_path: "data/cookies.json"
+  auto_retry: true
+  retry_max_attempts: 3
+  retry_delay: 3000
+
+notification:
+  sound_enabled: false
+  log_level: "INFO"

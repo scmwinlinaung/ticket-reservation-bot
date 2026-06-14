@@ -1,0 +1,33 @@
+credentials:
+  username: your_username
+  password: your_password
+  phone: '+66123456789'
+captcha:
+  service: 2captcha
+  api_key: your_2captcha_api_key
+  timeout: 120
+events:
+- url: https://www.thaiticketmajor.com/concert/example.html
+  sale_datetime: '2025-06-15T10:00:00'
+  ticket_count: 2
+  preferred_zones:
+  - VIP
+  - A
+  max_price: 5000
+behavior:
+  headless: false
+  stealth_mode: true
+  human_like_delay_min: 500
+  human_like_delay_max: 2000
+  max_queue_wait: 1800
+  screenshot_on_step: true
+  screenshot_dir: data/screenshots
+  save_cookies: true
+  cookies_path: data/cookies.json
+  auto_retry: true
+  retry_max_attempts: 5
+  retry_delay: 3000
+notification:
+  sound_enabled: true
+  sound_file: data/success.mp3
+  log_level: INFO
