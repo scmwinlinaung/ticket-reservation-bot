@@ -1,10 +1,25 @@
-# Thai Ticket Major Bot
+# Thai Ticket Major Bot + Multi-Provider Watcher
 
-A Python + Playwright automation bot for purchasing tickets on ThaiTicketMajor.com with anti-bot detection features.
+Two tools in one project:
+
+1. **Multi-Provider Ticket Watcher** (recommended) — watches event pages across
+   Thai Ticket Major, Ticketmaster, Live Nation, AXS, SeatGeek and any other
+   site, and alerts you loudly the moment tickets go on sale, sell out, or a
+   page becomes blocked. See [WATCHER.md](WATCHER.md).
+2. **Thai Ticket Major purchase bot** — automates the TTM purchase flow up to
+   payment (which stays manual).
 
 ---
 
 ## Quick Start
+
+### Watcher (multi-provider)
+
+```bash
+./watch.sh          # creates watch.yaml on first run, then edit it
+```
+
+### TTM purchase bot
 
 ```bash
 ./run.sh
@@ -135,15 +150,9 @@ Proceed with purchase? (y/n): y
 ## Running Tests
 
 ```bash
-python3 test_integration.py
+python3 -m pytest        # 45 offline unit tests (watcher + regressions)
+python3 test_integration.py   # legacy: live TTM browser test (interactive)
 ```
-
-All tests pass:
-- ✓ Browser launch
-- ✓ Navigation to Thai Ticket Major
-- ✓ Event discovery
-- ✓ Queue detection
-- ✓ Screenshot capture
 
 ---
 

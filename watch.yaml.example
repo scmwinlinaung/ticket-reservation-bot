@@ -1,0 +1,46 @@
+# Multi-provider ticket watcher config
+# Copy to watch.yaml and edit. Run:  ./watch.sh  (or: python3 -m src.watching)
+
+watch_interval: 120      # seconds between polls per target (jittered +/-25%)
+jitter: 0.25
+realert_minutes: 10      # re-alert every N min while ON SALE persists (0 = off)
+state_file: data/watcher_state.json
+log_level: INFO
+
+alerts:
+  sound:
+    enabled: true
+    # file: path/to/custom.mp3   # omit to use macOS system sound
+  desktop:
+    enabled: true              # macOS notification center popup
+  telegram:
+    enabled: false
+    bot_token: ""
+    chat_id: ""
+  webhook:
+    enabled: false
+    url: ""
+
+targets:
+  # --- Thai Ticket Major -----------------------------------------------------
+  - name: "CONCERT - Bangkok (TTM)"
+    url: https://www.thaiticketmajor.com/concert/example-event.html
+    sale_datetime: "2026-10-01T10:00:00"   # optional: countdown alerts at T-30/T-5/T-0
+
+  # --- Ticketmaster ------------------------------------------------------------
+  # Note: TM gates some event pages even against real browsers; the watcher
+  # reports "blocked" honestly rather than pretending the event is sold out.
+  - name: "Concert at TM"
+    url: https://www.ticketmaster.com/some-event/event/1E00XXXXXDCXXXXX
+
+  # --- Live Nation -------------------------------------------------------------
+  - name: "LN event"
+    url: https://www.livenation.com/event/allevents
+
+  # --- AXS / SeatGeek (browser-rendered automatically) --------------------------
+  # - name: "AXS event"
+  #   url: https://www.axs.com/events/123456/some-event/tickets
+
+  # --- Any other site (generic keyword detection) -------------------------------
+  # - name: "Venue box office"
+  #   url: https://www.example-venue.com/event/buy-tickets-here

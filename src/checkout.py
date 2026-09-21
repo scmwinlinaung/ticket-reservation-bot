@@ -1,7 +1,7 @@
 """Checkout and purchase completion module for Thai Ticket Major Bot."""
 
 import asyncio
-from typing import Optional, Dict
+from typing import Any, Dict, Optional
 from datetime import datetime
 from dataclasses import dataclass, asdict
 from playwright.async_api import Page
@@ -24,7 +24,7 @@ class BookingDetails:
 
     booking_number: Optional[str] = None
     event_name: Optional[str] = None
-    tickets: Dict[str, any] = None
+    tickets: Dict[str, Any] = None
     total_amount: Optional[int] = None
     timestamp: Optional[datetime] = None
     payment_method: Optional[str] = None
@@ -41,6 +41,11 @@ class CheckoutTimeoutError(Exception):
     """Raised when checkout times out."""
 
     pass
+
+
+def _blocking_input() -> str:
+    """Blocking stdin read, isolated at module level for testability."""
+    return input()
 
 
 class CheckoutHandler:
@@ -345,9 +350,17 @@ class CheckoutHandler:
         print(f"Press Enter when payment is complete...")
         print("=" * 60 + "\n")
 
-        # This waits indefinitely until user presses Enter
-        # The timeout is a failsafe
-        await asyncio.get_event_loop().run_in_executor(None, input)
+        # Wait for user input, with the timeout as a real failsafe so an
+        # abandoned checkout can't hang the bot (and browser) forever
+        try:
+            await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(None, _blocking_input),
+                timeout=timeout / 1000.0,
+            )
+        except asyncio.TimeoutError:
+            raise CheckoutTimeoutError(
+                f"Manual payment not confirmed within {timeout}ms"
+            )
 
     async def _extract_booking_details(self, page: Page, booking: BookingDetails) -> None:
         """Extract booking details from confirmation page.

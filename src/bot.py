@@ -8,7 +8,12 @@ from src.config import Config, ConfigManager, EventConfig
 from src.auth import Authenticator, AuthenticationError
 from src.queue import QueueHandler, QueueTimeoutError
 from src.selector import TicketSelector, SoldOutError
-from src.checkout import CheckoutHandler, CheckoutError, BookingDetails
+from src.checkout import (
+    CheckoutHandler,
+    CheckoutError,
+    CheckoutTimeoutError,
+    BookingDetails,
+)
 from src.utils import (
     get_logger,
     random_user_agent,
