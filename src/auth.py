@@ -1,6 +1,7 @@
 """Authentication module for Thai Ticket Major Bot."""
 
 import asyncio
+import time
 from typing import Optional, Tuple
 from playwright.async_api import Page, BrowserContext
 
@@ -207,20 +208,34 @@ class CaptchaSolver:
 class Authenticator:
     """Handles login and authentication for Thai Ticket Major."""
 
-    # Site-specific selectors (may need to be updated)
-    LOGIN_URL = "https://www.thaiticketmajor.com/member/login"
-    LOGOUT_URL = "https://www.thaiticketmajor.com/member/logout"
+    # Login lives on the event subdomain's PHP app (verified live 2026-12-10).
+    # The legacy www.thaiticketmajor.com/member/login path is denied at the
+    # edge (403) for all clients — never navigates to a form.
+    LOGIN_URL = "https://event.thaiticketmajor.com/user/signin.php?lang=en"
+    LOGOUT_URL = "https://event.thaiticketmajor.com/user/logout.php"
 
-    # Selectors (these are examples - will need verification)
+    # Selectors — verified against the live signin.php form (2026-12-10):
+    #   input[type=email][name=username] placeholder "Username (email)"
+    #   input[type=password][name=password]
+    #   button.btn-signin "Sign In"
+    # NB: generic button[type=submit] is WRONG here — the page has several
+    # unrelated submit buttons (search, language, notifications).
     SELECTORS = {
-        # Login form
-        "username_input": "input[name='username'], input[type='text'][id*='user'], input[id*='username']",
+        # Login form (signin.php renders desktop + mobile copies; both match)
+        "username_input": (
+            "input[name='username'][type='email'], input[name='username'], "
+            "input[type='email'][placeholder*='Username']"
+        ),
         "password_input": "input[name='password'], input[type='password']",
-        "login_button": "button[type='submit'], input[type='submit'], .btn-login, #loginBtn",
+        "login_button": (
+            # :not(.is-loading): the visible button stays in a loading state
+            # until page scripts settle; a stuck one is dead (unclickable)
+            "button.btn-red.btn-signin:not(.is-loading), button.btn-signin"
+        ),
         "captcha_input": "input[name='captcha'], input[id*='captcha']",
         "captcha_image": "img[src*='captcha'], img[id*='captcha']",
         # Post-login verification
-        "user_menu": ".user-menu, .member-profile, .logged-in",
+        "user_menu": ".user-menu, .member-profile, .logged-in, .btn-user",
         "logout_link": "a[href*='logout'], .logout",
         # Error messages
         "error_message": ".error, .alert-error, .login-error",
@@ -269,9 +284,40 @@ class Authenticator:
         self.logger.info(f"Attempting login for user: {credentials.username}")
 
         try:
-            # Navigate to login page
-            await page.goto(self.LOGIN_URL, wait_until="networkidle")
+            # Navigate to login page. NB: domcontentloaded + an explicit form
+            # wait, NOT networkidle — signin.php keeps background requests in
+            # flight (analytics/translate widget) and never goes quiet, so
+            # networkidle times out after 30s (seen live 2026-12-10).
+            resp = await page.goto(self.LOGIN_URL, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_selector(
+                    self.SELECTORS["username_input"], timeout=20000
+                )
+            except Exception:
+                pass  # blocked-page check below reports the real problem
             await human_like_delay(page, min_ms=1000, max_ms=2000)
+
+            # TTM's edge can interpose a "confirm you're a human" modal
+            # (checkbox + Proceed) or a hard denial page. Handle the modal,
+            # fail fast on the denial.
+            status = resp.status if resp else None
+            content = (await page.content())[:20000].lower()
+            page_blocked = (
+                "don't have permission to access" in content
+                or "access denied" in content
+            )
+            if status in (401, 403, 429) or page_blocked:
+                raise AuthenticationError(
+                    f"Login page blocked by TTM's edge (HTTP {status or '?'}, "
+                    f"{'denial page detected' if page_blocked else 'no denial text'}). "
+                    "This is path/IP-level blocking, not a credentials or selector "
+                    "problem — the form never loads. If it also shows Forbidden in "
+                    "your normal browser, the login path is gated for this network "
+                    "(Thai IP may be required); try a VPN or the TTM app. "
+                    "Screenshot: data/screenshots/auth_fail*.png"
+                )
+
+            await self._dismiss_akamai_check(page)
 
             # Check if already logged in
             if await self._check_login_status(page):
@@ -314,18 +360,40 @@ class Authenticator:
             # Take screenshot before login
             await take_screenshot(page, "before_login", self.config.behavior.screenshot_dir)
 
-            # Click login button
+            # Click login button; fall back to a direct JS click if the
+            # button stays non-actionable (overlay/loading-state residue)
             if not await safe_click(page, self.SELECTORS["login_button"], timeout=5000):
-                raise AuthenticationError("Could not click login button")
+                self.logger.warning("Standard click failed — trying direct JS click")
+                js_clicked = await page.evaluate(
+                    """() => {
+                        const btns = [...document.querySelectorAll('button.btn-signin, .btn-red.btn-signin')];
+                        const btn = btns.find(b => !b.classList.contains('is-loading')) || btns[0];
+                        if (!btn) return false;
+                        btn.click();
+                        return true;
+                    }"""
+                )
+                if not js_clicked:
+                    raise AuthenticationError("Could not click login button")
 
             # Wait for login to process
             await page.wait_for_load_state("networkidle", timeout=10000)
             await asyncio.sleep(3)
 
+            # The human-check modal can also appear on the login POST
+            await self._dismiss_akamai_check(page)
+
             # Take screenshot after login
             await take_screenshot(page, "after_login", self.config.behavior.screenshot_dir)
 
-            # Verify login success
+            # Verify login success: a redirect away from signin.php after
+            # submitting means the credentials were accepted (failed logins
+            # stay on the signin page with an error message)
+            if "signin.php" not in page.url:
+                self.logger.info("Login successful (redirected past signin page)")
+                self._is_logged_in = True
+                return True
+
             if await self._check_login_status(page):
                 self.logger.info("Login successful")
                 self._is_logged_in = True
@@ -342,6 +410,114 @@ class Authenticator:
             await take_screenshot(page, "login_error", self.config.behavior.screenshot_dir)
             raise AuthenticationError(f"Unexpected error during login: {e}")
 
+    async def _dismiss_akamai_check(self, page: Page) -> bool:
+        """Click through Akamai's "confirm you're a human" interstitial.
+
+        The modal shows a (often pre-checked) "I'm not a robot" checkbox and a
+        Proceed button. Clicking them is normal UI action — Akamai still
+        decides from its own signals whether to pass; this solves no puzzle.
+        The checkbox and button may live in the main document or an iframe.
+
+        Args:
+            page: Playwright page instance
+
+        Returns:
+            True if a Proceed/Continue button was found and clicked
+        """
+        try:
+            content = (await page.content())[:30000].lower()
+        except Exception:
+            return False
+        if "confirm you're a human" not in content and "not a robot" not in content:
+            return False
+
+        self.logger.info("Akamai human-check modal detected — clicking through")
+        await take_screenshot(page, "akamai_check", self.config.behavior.screenshot_dir)
+
+        scopes = [page]
+        try:
+            scopes.extend(f for f in page.frames if f is not page.main_frame)
+        except Exception:
+            pass
+
+        for scope in scopes:
+            try:
+                checkbox = await scope.query_selector("input[type='checkbox']")
+                if checkbox and await checkbox.is_visible() and not await checkbox.is_checked():
+                    await checkbox.click(timeout=3000)
+                    await asyncio.sleep(2)
+            except Exception:
+                pass
+
+            for text in ["Proceed", "Continue"]:
+                try:
+                    btn = await scope.query_selector(f"button:has-text('{text}'), input[value*='{text}']")
+                    if btn and await btn.is_visible():
+                        await btn.click(timeout=5000)
+                        try:
+                            await page.wait_for_load_state(
+                                "domcontentloaded", timeout=15000
+                            )
+                        except Exception:
+                            pass
+                        await asyncio.sleep(2)
+                        self.logger.info("Akamai human-check dismissed")
+                        return True
+                except Exception:
+                    continue
+
+        self.logger.warning("Human-check modal present but Proceed button not found — may need manual click")
+        return False
+
+    async def wait_for_manual_login(self, page: Page, timeout_s: int = 300) -> bool:
+        """Open the login page and wait for the user to log in by hand.
+
+        Fallback for when programmatic login is impossible (e.g. TTM's edge
+        blocks the automated browser): the user logs in themselves in the
+        visible browser window while this polls login state every few seconds.
+
+        Args:
+            page: Playwright page instance
+            timeout_s: How long to wait for the manual login
+
+        Returns:
+            True if the user completed login within the timeout
+        """
+        self.logger.info(f"Waiting for manual login (up to {timeout_s}s)...")
+
+        try:
+            await page.goto(self.LOGIN_URL, wait_until="domcontentloaded")
+        except Exception as e:
+            self.logger.warning(f"Could not navigate to login page: {e}")
+
+        # Make sure the window shows a usable form (modal dismissed, fields
+        # rendered) so the human can actually type and submit
+        await self._dismiss_akamai_check(page)
+        try:
+            await page.wait_for_selector(
+                self.SELECTORS["username_input"], timeout=15000
+            )
+            self.logger.info("Login form is ready in the browser window")
+        except Exception:
+            self.logger.warning(
+                "Login form not visible yet — if the window shows a robot "
+                "check, click Proceed; if it shows Forbidden, the path is blocked"
+            )
+
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            # A human-check modal may be blocking the form — click through it
+            await self._dismiss_akamai_check(page)
+
+            if await self._check_login_status(page):
+                self._is_logged_in = True
+                self.logger.info("Manual login detected")
+                return True
+            await asyncio.sleep(3)
+
+        self.logger.warning("Manual login not completed within timeout")
+        return False
+
     async def _check_login_status(self, page: Page) -> bool:
         """Check if currently logged in.
 
@@ -352,13 +528,11 @@ class Authenticator:
             True if logged in
         """
         try:
-            # Check for logged-in indicators
-            await page.wait_for_load_state("networkidle", timeout=5000)
+            # Give the current page a moment to settle — domcontentloaded,
+            # NOT networkidle (TTM pages keep background requests in flight)
+            await page.wait_for_load_state("domcontentloaded", timeout=5000)
 
-            # Check URL (often redirects to profile page after login)
             current_url = page.url
-            if "/member/" in current_url and "/login" not in current_url:
-                return True
 
             # Check for user menu elements
             user_menu = await page.query_selector(self.SELECTORS["user_menu"])
@@ -369,6 +543,14 @@ class Authenticator:
             logout = await page.query_selector(self.SELECTORS["logout_link"])
             if logout:
                 return True
+
+            # Logged-in pages show the account email in the header; the
+            # signin page never does (input values are not page content)
+            if self.config.credentials and "/signin" not in current_url:
+                email = self.config.credentials.username.lower()
+                content = (await page.content()).lower()
+                if email and email in content:
+                    return True
 
             return False
 

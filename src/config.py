@@ -22,6 +22,7 @@ class Credentials(BaseModel):
     username: str
     password: str
     phone: Optional[str] = None  # For Thai phone verification
+    passport_number: Optional[str] = None  # For foreign-buyer ID fields at checkout
 
 
 class CaptchaConfig(BaseModel):
@@ -113,10 +114,12 @@ class ConfigManager:
         username = os.getenv("TTM_USERNAME")
         password = os.getenv("TTM_PASSWORD")
         phone = os.getenv("TTM_PHONE")
+        passport = os.getenv("TTM_PASSPORT")
 
         if username and password:
             self.config.credentials = Credentials(
-                username=username, password=password, phone=phone
+                username=username, password=password, phone=phone,
+                passport_number=passport,
             )
 
         # CAPTCHA config from environment

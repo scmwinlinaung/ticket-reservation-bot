@@ -83,70 +83,64 @@ class ThaiTicketMajorBot:
         self.logger.info("Bot initialized successfully")
 
     async def _launch_browser(self) -> None:
-        """Launch browser with anti-detection measures."""
+        """Launch the browser, preferring the user's real Chrome.
+
+        TTM's edge denies the login path (/member/login) to Playwright's
+        bundled engines (403 Forbidden), but allows the real Chrome binary —
+        so channel="chrome" is tried first. Genuine fingerprint, nothing
+        spoofed; bundled engines remain as fallbacks.
+        """
         import platform
 
-        # Base launch options
-        launch_options = {
-            "headless": self.config.behavior.headless,
-        }
-
-        # Platform-specific arguments
         system = platform.system()
+        headless = self.config.behavior.headless
+
+        # Launch args (Chromium-family only; WebKit ignores custom args)
+        args = []
         if system == "Linux":
-            launch_options["args"] = [
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-            ]
-        elif system == "Darwin":  # macOS
-            launch_options["args"] = []
-        elif system == "Windows":
-            launch_options["args"] = []
+            args = ["--no-sandbox", "--disable-setuid-sandbox"]
+        elif self.config.behavior.stealth_mode:
+            args.append("--disable-blink-features=AutomationControlled")
 
-        # Add anti-automation flag if stealth mode is enabled
-        if self.config.behavior.stealth_mode:
-            if "args" not in launch_options:
-                launch_options["args"] = []
-            launch_options["args"].append("--disable-blink-features=AutomationControlled")
+        self._using_real_chrome = False
 
-        # Try multiple browsers, with fallbacks
+        # (label, engine, launch kwargs) in priority order. Real Chrome first:
+        # it is the only engine observed to pass TTM's login-path edge block.
+        candidates = [
+            ("chrome (installed)", "chromium", {"channel": "chrome", "headless": headless, "args": args}),
+        ]
+        if system == "Darwin":
+            # Safari's engine is built-in and renders TTM content pages well
+            candidates.append(("webkit", "webkit", {"headless": headless}))
+        candidates.append(("chromium (bundled)", "chromium", {"headless": headless, "args": args}))
+        candidates.append(("firefox", "firefox", {"headless": headless}))
+
         browser_launched = False
         last_error = None
 
-        # Browser priority order to try
-        browsers_to_try = ["chromium", "firefox"]
-        if system == "Darwin":  # macOS - Safari is built-in
-            browsers_to_try = ["webkit", "chromium", "firefox"]
-
-        for browser_name in browsers_to_try:
+        for label, engine, options in candidates:
             try:
-                self.logger.info(f"Attempting to launch {browser_name}...")
-
-                if browser_name == "chromium":
-                    self._browser = await self._playwright.chromium.launch(**launch_options)
-                elif browser_name == "firefox":
-                    self._browser = await self._playwright.firefox.launch(**launch_options)
-                elif browser_name == "webkit":
-                    # Safari on macOS - note: WebKit doesn't support custom args
-                    self._browser = await self._playwright.webkit.launch(
-                        headless=self.config.behavior.headless
-                    )
-
-                self.logger.info(f"Successfully launched {browser_name}")
+                self.logger.info(f"Attempting to launch {label}...")
+                launcher = getattr(self._playwright, engine)
+                self._browser = await launcher.launch(**options)
+                if options.get("channel") == "chrome":
+                    self._using_real_chrome = True
+                self.logger.info(f"Successfully launched {label}")
                 browser_launched = True
                 break
-
             except Exception as e:
-                self.logger.warning(f"Failed to launch {browser_name}: {e}")
+                self.logger.warning(f"Failed to launch {label}: {e}")
                 last_error = e
                 continue
 
         if not browser_launched:
             raise RuntimeError(f"Failed to launch any browser. Last error: {last_error}")
 
-        # Create context with realistic settings
+        # Context with realistic settings. Deliberately NO user_agent override:
+        # a random UA on a different engine is a classic mismatch bot signal —
+        # this is likely what got /member/login denied. The browser's native
+        # UA is coherent with everything else it sends.
         context_options = {
-            "user_agent": random_user_agent(),
             "viewport": random_viewport(),
             "locale": "th-TH",
             "timezone_id": "Asia/Bangkok",
@@ -178,13 +172,21 @@ class ThaiTicketMajorBot:
         self.logger.debug("Applying stealth measures...")
 
         if self._page:
-            # Hide automation indicators
-            await self._page.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['th-TH', 'th', 'en-US', 'en']});
-                window.chrome = {runtime: {}};
-            """)
+            if getattr(self, "_using_real_chrome", False):
+                # Real Chrome already has coherent navigator/window objects;
+                # faking plugins or window.chrome here would only degrade it.
+                # Just hide the automation flag.
+                await self._page.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+            else:
+                # Hide automation indicators on bundled engines
+                await self._page.add_init_script("""
+                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                    Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                    Object.defineProperty(navigator, 'languages', {get: () => ['th-TH', 'th', 'en-US', 'en']});
+                    window.chrome = {runtime: {}};
+                """)
 
     async def login(self, force_new: bool = False) -> bool:
         """Perform login to Thai Ticket Major.
@@ -237,6 +239,38 @@ class ThaiTicketMajorBot:
             self.logger.error(f"Authentication failed: {e}")
             await take_screenshot(self._page, "auth_fail", self.config.behavior.screenshot_dir)
             return False
+
+    def mark_logged_in(self) -> None:
+        """Mark the session as logged-in without running a login flow.
+
+        For events on non-TTM providers (e.g. AllTicket): the TTM account is
+        irrelevant there, so auto_mode skips login entirely — the user logs
+        into the provider's own site by hand in the window if needed.
+        """
+        self._is_logged_in = True
+
+    async def manual_login_wait(self, timeout_s: int = 300) -> bool:
+        """Wait for the user to log in by hand in the visible browser window.
+
+        Fallback when automatic login fails; on success the session cookies
+        are saved so future runs restore without logging in again.
+
+        Args:
+            timeout_s: How long to wait for the manual login
+
+        Returns:
+            True if login completed within the timeout
+        """
+        if not self._is_initialized:
+            await self.initialize()
+
+        ok = await self.authenticator.wait_for_manual_login(self._page, timeout_s)
+        if ok:
+            self._is_logged_in = True
+            cookies = await self.authenticator.save_session(self._context)
+            if cookies:
+                self.config_manager.save_cookies(cookies)
+        return ok
 
     async def purchase_tickets(
         self,

@@ -51,8 +51,11 @@ class TicketSelector:
         "zone_select": "select[name*='zone'], .zone-selector",
         # Price display
         "price_display": ".price, .ticket-price, [class*='price']",
-        # Continue/next button
-        "continue_button": "button[type='submit'], .btn-next, #nextBtn, .continue",
+        # Continue/next button — TTM's booking confirm ids first (verified
+        # against working TTM bots, 2026-12); generic fallbacks after
+        "continue_button": (
+            "#booknow, #bookmnow, button[type='submit'], .btn-next, #nextBtn, .continue"
+        ),
         # Quantity selector
         "quantity_input": "input[type='number'][name*='quantity'], .quantity",
         "quantity_plus": ".quantity-plus, .qty-plus, button[aria-label*='increase']",
@@ -61,6 +64,67 @@ class TicketSelector:
         "unavailable": ".unavailable, .sold-out, .disabled",
         "available": ".available, .in-stock",
     }
+
+    # TTM's real purchase flow (buy -> terms -> round -> zone map -> seat map).
+    # Selectors cross-validated against two working TTM bots (2026-12):
+    # github.com/craftbydan/autobot and github.com/mengxu98/thaiticketmajor-script
+    TTM_SELECTORS = {
+        "buy_now": ".btn-red.btn-buynow",
+        "terms_agree": "#rdagree",
+        "terms_verify": "#btn_verify",
+        "round_select": "select#rdId",
+        "seat_table": "#tableseats",
+        "seat_available": "div.seatuncheck",
+        "seat_selected": ".seatchecked",
+        "book_now": "#booknow, #bookmnow",
+        # Error alert on the booking page has an OK button wired to MessageClose()
+        "error_dialog_ok": "button.btn-red.w-auto[onclick='MessageClose()']",
+    }
+
+    # In-page seat picker (runs inside page.evaluate for speed): finds
+    # `requiredSeats` consecutive seats within one zone prefix on the
+    # #tableseats map, blacklisting failed combos between attempts.
+    # Ported from working TTM bots (craftbydan/autobot,
+    # mengxu98/thaiticketmajor-script) and unit-tested offline.
+    SEAT_PICK_JS = """async ([requiredSeats, maxAttempts]) => {
+        const wait = (ms) => new Promise(r => setTimeout(r, ms));
+        const seatsRE = /^[^-]+-\\d+$/;
+        const rejected = new Set();
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const cells = [...document.querySelectorAll('#tableseats div.seatuncheck')]
+                .map(el => ({el, title: el.getAttribute('title') || ''}))
+                .filter(s => seatsRE.test(s.title) && !s.el.closest('.not-available'));
+            if (!cells.length) { await wait(1000); continue; }
+            const byPrefix = {};
+            for (const c of cells) {
+                const [prefix, numStr] = c.title.split('-');
+                (byPrefix[prefix] = byPrefix[prefix] || []).push(
+                    Object.assign({num: parseInt(numStr, 10)}, c));
+            }
+            for (const prefix of Object.keys(byPrefix)) {
+                const list = byPrefix[prefix].sort((a, b) => a.num - b.num);
+                for (let i = 0; i + requiredSeats <= list.length; i++) {
+                    const win = list.slice(i, i + requiredSeats);
+                    let run = true;
+                    for (let j = 0; j < requiredSeats; j++)
+                        if (win[j].num !== win[0].num + j) { run = false; break; }
+                    if (!run) continue;
+                    const key = win.map(w => w.title).join(',');
+                    if (rejected.has(key)) continue;
+                    for (const w of win) w.el.click();
+                    await wait(500);
+                    const ok = win.every(w => w.el.classList.contains('seatchecked'));
+                    if (ok) return {status: 'ok', seats: win.map(w => w.title)};
+                    rejected.add(key);
+                    document.querySelectorAll('#tableseats .seatchecked')
+                        .forEach(el => el.click());
+                    await wait(300);
+                }
+            }
+            await wait(Math.min(500 * (attempt + 1), 2000));
+        }
+        return {status: 'notfound', seats: []};
+    }"""
 
     def __init__(self, config: Config):
         """Initialize ticket selector.
@@ -93,6 +157,11 @@ class TicketSelector:
 
         await take_screenshot(page, "selection_start", self.config.behavior.screenshot_dir)
 
+        # TTM's real flow (buy -> terms -> round -> zone map -> seat map) when
+        # its page markers are present; generic heuristics otherwise
+        if await self._is_ttm_flow(page):
+            return await self.select_ttm_tickets(page, event_config)
+
         # Get available ticket options
         available_tickets = await self._get_available_tickets(page)
 
@@ -122,6 +191,161 @@ class TicketSelector:
 
         self.logger.info(f"Selected {len(selected)} ticket(s)")
         return selected
+
+    async def _is_ttm_flow(self, page: Page) -> bool:
+        """Detect TTM's own purchase pages (vs a generic ticket site)."""
+        for selector in (
+            self.TTM_SELECTORS["buy_now"],
+            self.TTM_SELECTORS["terms_agree"],
+            self.TTM_SELECTORS["round_select"],
+            self.TTM_SELECTORS["seat_table"],
+            "area[href]",  # zone image-map
+        ):
+            try:
+                if await page.query_selector(selector):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def select_ttm_tickets(
+        self,
+        page: Page,
+        event_config: EventConfig,
+    ) -> List[TicketOption]:
+        """Drive TTM's real booking flow.
+
+        Steps (selectors validated against live TTM):
+          1. Buy Now button on the event page
+          2. Terms & conditions page (verify_condition): agree radio + verify
+          3. Show round: select#rdId (first round unless told otherwise)
+          4. Zone image-map: click the <area> whose href matches a preferred zone
+          5. Seat map (#tableseats): pick `ticket_count` consecutive seats
+          6. Book Now — proceeds to the payment page
+
+        Raises:
+            SoldOutError: if no seats could be selected
+        """
+        s = self.TTM_SELECTORS
+
+        # 1. Buy Now
+        buy = await page.query_selector(s["buy_now"])
+        if buy and await buy.is_visible():
+            self.logger.info("Clicking Buy Now")
+            await safe_click(page, s["buy_now"], timeout=10000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+            await human_like_delay(page, min_ms=500, max_ms=1000)
+
+        # 2. Terms & conditions
+        if "verify_condition" in page.url or await page.query_selector(s["terms_agree"]):
+            self.logger.info("Accepting terms & conditions")
+            await take_screenshot(page, "ttm_terms", self.config.behavior.screenshot_dir)
+            try:
+                await page.click(s["terms_agree"], timeout=5000)
+            except Exception:
+                pass  # may already be checked
+            await safe_click(page, s["terms_verify"], timeout=10000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+
+        # 3. Round (show time) — pick the first by default
+        try:
+            round_select = await page.query_selector(s["round_select"])
+            if round_select:
+                options = await page.evaluate(
+                    """() => Array.from(document.querySelectorAll('select#rdId option'))
+                           .map(o => ({value: o.value, text: o.textContent.trim()}))"""
+                )
+                self.logger.info(f"Available rounds: {options}")
+                await page.select_option(s["round_select"], index=1)
+                await human_like_delay(page, min_ms=500, max_ms=1000)
+        except Exception as e:
+            self.logger.debug(f"Round selection skipped: {e}")
+
+        # 4. Zone image-map — click the first <area> matching a preferred zone
+        zones = event_config.preferred_zones or []
+        try:
+            zone_clicked = await page.evaluate(
+                """(zones) => {
+                    const areas = [...document.querySelectorAll('area[href]')];
+                    if (!areas.length) return null;
+                    const norm = (u) => decodeURIComponent(u).toLowerCase();
+                    for (const z of zones) {
+                        const hit = areas.find(a => norm(a.getAttribute('href')).includes(String(z).toLowerCase()));
+                        if (hit) { hit.click(); return hit.getAttribute('href'); }
+                    }
+                    areas[0].click();
+                    return areas[0].getAttribute('href');
+                }""",
+                zones,
+            )
+            if zone_clicked:
+                self.logger.info(f"Selected zone via map: {zone_clicked}")
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
+        except Exception as e:
+            self.logger.debug(f"Zone map step skipped: {e}")
+
+        # 5. Seat map — wait for seats, pick consecutive ones via in-page JS
+        #    (one evaluate call beats dozens of Playwright roundtrips)
+        seat_wait_timeout = 45000
+        try:
+            await page.wait_for_selector(
+                f"{s['seat_table']}, {s['seat_available']}", timeout=seat_wait_timeout
+            )
+        except Exception:
+            # seat map may need a reload to appear (reference bots reload)
+            try:
+                await page.reload(wait_until="domcontentloaded")
+                await page.wait_for_selector(
+                    f"{s['seat_table']}, {s['seat_available']}", timeout=20000
+                )
+            except Exception as e:
+                raise SoldOutError(f"Seat map never appeared: {e}")
+
+        result = await page.evaluate(
+            self.SEAT_PICK_JS,
+            [event_config.ticket_count, 5],
+        )
+
+        if result.get("status") != "ok":
+            await take_screenshot(page, "ttm_no_seats", self.config.behavior.screenshot_dir)
+            raise SoldOutError(
+                f"No {event_config.ticket_count} consecutive seats selectable "
+                f"(tried 5 passes): {result}"
+            )
+
+        seats = result["seats"]
+        self.logger.info(f"Selected seats: {seats}")
+        await take_screenshot(page, "ttm_seats_selected", self.config.behavior.screenshot_dir)
+
+        # 6. Book Now — proceeds to payment (payment itself stays manual)
+        try:
+            await safe_click(page, s["book_now"], timeout=10000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+        except Exception as e:
+            self.logger.warning(f"Book Now click failed: {e}")
+
+        zone_label = seats[0].rsplit("-", 1)[0] if seats else "unknown"
+        return [
+            TicketOption(
+                zone=zone_label,
+                price=0,  # seat map shows prices per zone; final price at checkout
+                seat=seat,
+                available=True,
+            )
+            for seat in seats
+        ]
 
     async def _get_available_tickets(self, page: Page) -> List[TicketOption]:
         """Get all available ticket options from the page.

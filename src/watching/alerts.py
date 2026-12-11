@@ -181,7 +181,7 @@ class AlertDispatcher:
             f"detected via: {signals}"
         )
         if transition.new == PageStatus.ON_SALE:
-            message += "\n\nOPEN THE PAGE AND BUY NOW!"
+            message += "\n\nOPEN THE PAGE AND BUY NOW! (or: ./auto.sh for auto-click entry)"
         await self.broadcast(title, message)
 
     async def presale_countdown(self, target, minutes_left: int) -> None:

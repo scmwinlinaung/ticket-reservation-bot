@@ -57,6 +57,14 @@ class CheckoutHandler:
         "name_input": "input[name*='name'], #firstName, #fullName",
         "email_input": "input[name*='email'], input[type='email']",
         "phone_input": "input[name*='phone'], input[name*='mobile'], #phone",
+        # Identity — TTM checkout can ask for Thai ID or passport before
+        # payment (foreign buyers use passport; TTM's own field placeholder
+        # is "Passport/ID Number", name=passport_number)
+        "passport_input": (
+            "input[name*='passport'], input[id*='passport'], "
+            "input[placeholder*='Passport'], input[name*='idcard'], "
+            "input[id*='idcard'], input[name*='id_number']"
+        ),
         # Payment
         "payment_method": "input[name*='payment'], .payment-method",
         "credit_card": "input[name*='card'], .credit-card-option",
@@ -213,6 +221,27 @@ class CheckoutHandler:
                 self.logger.debug(f"Filled phone: {phone}")
         except Exception as e:
             self.logger.debug(f"Could not fill phone: {e}")
+
+        # ID / passport field (required for foreign buyers before payment):
+        # fill from TTM_PASSPORT when set; warn loudly otherwise so the user
+        # knows to type it manually in the window before paying
+        try:
+            id_field = await page.query_selector(self.SELECTORS["passport_input"])
+            if id_field and await id_field.is_visible():
+                passport = getattr(credentials, "passport_number", None)
+                if passport:
+                    await safe_fill(page, self.SELECTORS["passport_input"], passport)
+                    self.logger.info("Filled passport/ID field from TTM_PASSPORT")
+                else:
+                    self.logger.warning(
+                        "Checkout asks for passport/ID but TTM_PASSPORT is not set "
+                        "in .env — fill it by hand in the browser window before paying"
+                    )
+                    await take_screenshot(
+                        page, "passport_field_needs_manual", self.config.behavior.screenshot_dir
+                    )
+        except Exception as e:
+            self.logger.debug(f"Could not fill passport/ID: {e}")
 
         await human_like_delay(page, min_ms=300, max_ms=800)
 

@@ -1,15 +1,31 @@
-"""Entry point for Thai Ticket Major Bot - Interactive Mode Only."""
+"""Entry point for Thai Ticket Major Bot.
 
+No arguments  -> interactive mode (guided prompts).
+--url URL     -> auto mode: credentials from .env, bot waits for the sale,
+                 auto-clicks Buy / Join Queue / queue buttons, stops before
+                 payment. This is what ./auto.sh drives.
+"""
+
+import argparse
 import asyncio
 import sys
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlparse
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import Config, EventConfig, Credentials, BehaviorConfig
+from pydantic import ValidationError
+
+from src.config import (
+    Config,
+    ConfigManager,
+    EventConfig,
+    Credentials,
+    BehaviorConfig,
+)
 from src.bot import ThaiTicketMajorBot
 from src.discovery import EventDiscovery
 from src.utils import get_logger, setup_logging
@@ -113,6 +129,147 @@ async def interactive_discovery(bot: ThaiTicketMajorBot, discovery: EventDiscove
                 return events[int(idx) - 1]
 
 
+def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
+    """Parse CLI args. Any of these (except --dry-run alone) selects auto mode."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Thai Ticket Major bot. Run with no arguments for interactive mode, "
+            "or pass --url for one-command automation (auto buy/queue click)."
+        )
+    )
+    parser.add_argument("--url", help="Event URL to purchase (enables auto mode)")
+    parser.add_argument(
+        "--tickets", type=int, default=2, help="Number of tickets (default 2)"
+    )
+    parser.add_argument(
+        "--sale",
+        help="Sale start time, ISO with timezone (e.g. 2026-12-20T10:00:00+07:00); "
+        "omit to monitor continuously from now",
+    )
+    parser.add_argument(
+        "--zones", help="Preferred zones, space-separated (e.g. 'VIP A B')"
+    )
+    parser.add_argument(
+        "--max-price", type=int, help="Maximum price per ticket in THB"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved configuration and exit (no browser, no login)",
+    )
+    args = parser.parse_args(argv)
+    if args.dry_run and not args.url:
+        parser.error("--dry-run requires --url")
+    return args
+
+
+def build_event_config(args: argparse.Namespace) -> EventConfig:
+    """Map parsed CLI args to an EventConfig (shared by auto mode and tests)."""
+    return EventConfig(
+        url=args.url,
+        sale_datetime=args.sale,
+        ticket_count=args.tickets,
+        preferred_zones=args.zones.split() if args.zones else [],
+        max_price=args.max_price,
+    )
+
+
+async def auto_mode(args: argparse.Namespace) -> None:
+    """Non-interactive purchase flow.
+
+    Credentials come from .env (loaded by ConfigManager); the bot opens a
+    headed browser, waits for the sale, clicks Buy / Join Queue and keeps the
+    queue moving, then stops at the payment page — payment stays manual.
+    """
+    config = ConfigManager().config
+    config.behavior = BehaviorConfig(headless=False, stealth_mode=True)
+
+    try:
+        event_config = build_event_config(args)
+    except ValidationError:
+        print("✗ Invalid options — tickets must be between 1 and 10")
+        sys.exit(1)
+
+    print_header("THAI TICKET MAJOR BOT — AUTO MODE")
+    print(f"  Event: {event_config.url}")
+    print(f"  Tickets: {event_config.ticket_count}")
+    if event_config.preferred_zones:
+        print(f"  Preferred zones: {', '.join(event_config.preferred_zones)}")
+    if event_config.max_price:
+        print(f"  Max price: {event_config.max_price} THB")
+    if event_config.sale_datetime:
+        print(f"  Sale opens: {event_config.sale_datetime} (bot clicks the moment the button appears)")
+    else:
+        print("  Sale opens: monitoring continuously (no sale time given)")
+    print("  Payment: manual — the bot stops at the payment page")
+
+    if args.dry_run:
+        found = config.credentials is not None
+        print(f"  Credentials: {'found in .env' if found else 'MISSING (set TTM_USERNAME/TTM_PASSWORD in .env)'}")
+        print("\nDry run OK - no browser opened.")
+        return
+
+    if not config.credentials:
+        print("✗ No credentials in .env — set TTM_USERNAME and TTM_PASSWORD")
+        sys.exit(1)
+
+    bot = ThaiTicketMajorBot(config)
+    try:
+        print("\nInitializing browser...")
+        await bot.initialize()
+        print("✓ Browser initialized")
+
+        # TTM login only makes sense for thaiticketmajor.com events; on other
+        # providers (AllTicket etc.) skip it — the user logs into that site's
+        # own account by hand in the window before the sale if needed
+        event_host = urlparse(event_config.url).netloc.lower()
+        is_ttm = "thaiticketmajor.com" in event_host
+
+        if is_ttm:
+            print("Logging in...")
+            if not await bot.login():
+                print("✗ Automatic login failed (screenshot: data/screenshots/auth_fail*.png)")
+                print("\n  Falling back to MANUAL LOGIN:")
+                print("  log in yourself in the opened browser window — the bot will")
+                print("  detect it and continue (waiting up to 5 minutes).")
+                print("  NOTE: if that window shows 'Forbidden' / 'Access Denied', TTM's")
+                print("  edge is blocking the login path for this network — no bot fix")
+                print("  can bypass that; try a VPN (Thai IP) or the TTM mobile app.\n")
+                if not await bot.manual_login_wait(timeout_s=300):
+                    print("✗ Still not logged in — aborting")
+                    sys.exit(1)
+            print("✓ Logged in successfully\n")
+        else:
+            print(f"Event is on {event_host} — skipping TTM login (not needed here)")
+            print("If this site needs an account to buy, log in by hand in the")
+            print("opened browser window BEFORE the sale opens.\n")
+            bot.mark_logged_in()
+
+        logger = get_logger()
+        progress = ProgressTracker(logger)
+
+        booking = await bot.purchase_tickets(
+            event_config,
+            auto_confirm_payment=False,
+            on_progress=progress.update,
+        )
+
+        if booking:
+            print_header("PURCHASE COMPLETE!")
+            if booking.booking_number:
+                print(f"Booking Number: {booking.booking_number}")
+            print(f"Status: {booking.status}")
+            print(f"Timestamp: {booking.timestamp}")
+            print("=" * 60)
+        else:
+            print("\n✗ Purchase failed — check logs and data/screenshots/")
+
+    except KeyboardInterrupt:
+        print("\n\nInterrupted by user")
+    finally:
+        await bot.close()
+
+
 async def interactive_mode() -> None:
     """Run interactive configuration mode."""
     print_header("THAI TICKET MAJOR BOT")
@@ -204,6 +361,13 @@ async def interactive_mode() -> None:
         if max_price_input.isdigit():
             event_config.max_price = int(max_price_input)
 
+        sale_input = input(
+            "Sale start time (ISO with timezone, e.g. 2026-09-26T10:00:00+07:00 "
+            "= 12:00 JST; press Enter to start monitoring immediately): "
+        ).strip()
+        if sale_input:
+            event_config.sale_datetime = sale_input
+
         # Summary
         print_subheader("Configuration Summary")
         print(f"  Event: {event.title if event else event_config.url}")
@@ -211,6 +375,8 @@ async def interactive_mode() -> None:
         print(f"  Preferred zones: {', '.join(event_config.preferred_zones)}")
         if event_config.max_price:
             print(f"  Max price: {event_config.max_price} THB")
+        if event_config.sale_datetime:
+            print(f"  Sale opens: {event_config.sale_datetime} (bot clicks the moment the button appears)")
 
         confirm = input("\nProceed with purchase? (y/n): ").strip().lower()
         if confirm != 'y':
@@ -251,7 +417,11 @@ async def interactive_mode() -> None:
 
 async def main():
     """Main entry point."""
-    await interactive_mode()
+    args = parse_args()
+    if args.url:
+        await auto_mode(args)
+    else:
+        await interactive_mode()
 
 
 if __name__ == "__main__":

@@ -218,3 +218,21 @@ async def test_presale_alerts_dont_refire(tmp_path, capsys):
     await scheduler._check_presale(target)  # again: no new alerts
     assert capsys.readouterr().out == ""
     assert scheduler.state.get("https://e.com/a").presale_alerts_sent == first_run_flags
+
+
+async def test_presale_countdown_with_explicit_offset(tmp_path, capsys):
+    """A tz-aware sale_datetime (e.g. "+07:00") must not crash the naive
+    now() comparison and must fire the same countdown alerts."""
+    from datetime import datetime, timedelta, timezone
+
+    aware = datetime.now(timezone.utc) + timedelta(minutes=2)
+    soon = aware.isoformat()  # e.g. 2026-09-23T02:00:00+00:00
+    script = {"https://e.com/a": [PageStatus.NOT_ON_SALE]}
+    scheduler, _ = make_scheduler(script, tmp_path)
+
+    target = WatchTarget(url="https://e.com/a", name="P", sale_datetime=soon)
+    await scheduler._check_presale(target)  # must not raise TypeError
+
+    out = capsys.readouterr().out
+    assert "opens in" in out or "open" in out
+    assert scheduler.state.get("https://e.com/a").presale_alerts_sent

@@ -1,10 +1,29 @@
 # How to Run the Bot
 
-The bot runs in **interactive mode only** - just run the script and follow the prompts.
+Two ways to run:
+
+- **`./auto.sh` — one-command automation (recommended for sale day).** Logs in from `.env`, waits for the sale, and auto-clicks Buy / "Join the queue" / queue buttons until ticket selection. **Stops before payment — you pay** in the opened browser.
+- `./run.sh` — interactive mode, guided prompts.
+- `./watch.sh` — monitoring-only watcher: alerts but never clicks.
 
 ---
 
-## Quick Start
+## One-Command Automation
+
+```bash
+./auto.sh                      # pick an event from watch.yaml
+./auto.sh --url https://www.thaiticketmajor.com/concert/xxx.html --tickets 2 \
+          --sale 2026-12-20T10:00:00+07:00 --zones "VIP A" --max-price 3500
+```
+
+Requirements: `.env` with `TTM_USERNAME` / `TTM_PASSWORD`. With `--sale` the bot
+pre-positions on the event page and starts rapid polling 30s before open; without
+it, it monitors continuously from launch. Add `--dry-run` to print the resolved
+config without opening a browser.
+
+---
+
+## Interactive Mode
 
 ```bash
 ./run.sh

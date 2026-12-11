@@ -2,9 +2,10 @@
 
 import asyncio
 import re
+import time
 from typing import Optional, Callable
 from datetime import datetime
-from playwright.async_api import Page
+from playwright.async_api import ElementHandle, Page
 
 from src.config import Config, EventConfig
 from src.utils import (
@@ -34,8 +35,12 @@ class QueueHandler:
 
     # Selectors for queue detection (will need verification)
     SELECTORS = {
-        # Buy button (before queue)
-        "buy_button": "a.btn-buy, button.buy-ticket, .purchase-btn, #buyBtn",
+        # Buy button (before queue) — TTM: a.btn-buy; AllTicket: hidden-until-
+        # on-sale BUY NOW button (btn-atk-primary-info, verified 2026-12-10)
+        "buy_button": (
+            "a.btn-buy, button.buy-ticket, .purchase-btn, #buyBtn, "
+            "button.btn-atk-primary-info"
+        ),
         # Queue/waiting room indicators
         "queue_container": ".queue-room, .waiting-room, #queueRoom",
         "queue_position": ".queue-position, .position, .queue-number",
@@ -49,6 +54,45 @@ class QueueHandler:
         "sold_out": ".sold-out, .unavailable, #soldOut",
     }
 
+    # Buttons that join/advance a waiting room. TTM queue pages sometimes need
+    # an explicit click ("Join Queue" / "เข้าคิว" / "Continue") before you are
+    # actually in line. Matching is word-stem based (see QUEUE_ENTRY_WORDS) so
+    # any join/queue wording is caught; QUEUE_ENTRY_TEXTS adds full phrases for
+    # buttons that don't mention the queue at all ("Continue"). Deliberately
+    # excludes generic "buy" text: the buy button has its own selector and flow.
+    QUEUE_ENTRY_TEXTS = [
+        "continue", "proceed",
+        # Thai
+        "ไปต่อ", "ดำเนินการต่อ",
+    ]
+
+    # Word stems: any clickable element whose text contains one of these is
+    # treated as a queue action (substring match, case-insensitive)
+    QUEUE_ENTRY_WORDS = [
+        "queue", "join", "waiting room", "get in line",
+        "คิว", "ห้องรอ", "เข้าแถว",
+    ]
+
+    # Inverse actions that must NEVER be auto-clicked even though they
+    # mention the queue
+    QUEUE_ENTRY_EXCLUDES = [
+        "leave", "exit", "cancel", "quit", "skip", "give up",
+        "ออกจาก", "ยกเลิก",
+    ]
+
+    QUEUE_BUTTON_SELECTOR = (
+        "button, a, [role='button'], input[type='submit'], input[type='button']"
+    )
+
+    # TTM's waiting rooms are Queue-it redirects — the URL is the reliable
+    # signal (verified against a working TTM bot: queue-it.net / queue subdomain)
+    QUEUE_URL_PATTERNS = ("queue-it", "queue.thaiticketmajor")
+
+    # TTM session keepalive endpoint (pinged during long queue waits so the
+    # session doesn't expire while standing in line)
+    KEEPALIVE_URL = "https://event.thaiticketmajor.com/user/checklogin.php"
+    KEEPALIVE_INTERVAL_S = 600
+
     def __init__(self, config: Config):
         """Initialize queue handler.
 
@@ -60,6 +104,152 @@ class QueueHandler:
         self._queue_start_time: Optional[datetime] = None
         self._queue_position: Optional[int] = None
         self._initial_position: Optional[int] = None
+        self._last_queue_click: tuple = None  # (text, monotonic time)
+        self._last_keepalive: float = time.monotonic()
+
+    @staticmethod
+    def _matches_queue_entry(text: str) -> bool:
+        """Return True if button text looks like a queue-entry action.
+
+        Matches any button mentioning join/queue/waiting-room wording
+        (word-stem substring) plus standalone continue/proceed phrases,
+        while never matching inverse actions like "Leave Queue".
+
+        Args:
+            text: Visible button text (any case, any whitespace)
+
+        Returns:
+            True if the text looks like a queue-entry action
+        """
+        normalized = re.sub(r"\s+", " ", (text or "")).strip().lower()
+        if not normalized or len(normalized) > 60:  # buttons are short
+            return False
+        if any(x in normalized for x in QueueHandler.QUEUE_ENTRY_EXCLUDES):
+            return False
+        if any(p in normalized for p in QueueHandler.QUEUE_ENTRY_TEXTS):
+            return True
+        return any(w in normalized for w in QueueHandler.QUEUE_ENTRY_WORDS)
+
+    async def find_queue_button(self, page: Page) -> Optional[ElementHandle]:
+        """Find a visible, enabled queue-entry button on the page.
+
+        Scans the main document and every child frame — some waiting rooms
+        embed the queue widget in an iframe, which page-level selectors
+        cannot see into.
+
+        Args:
+            page: Playwright page instance
+
+        Returns:
+            The first matching element, or None if nothing matches
+        """
+        scopes = [page]
+        try:
+            scopes.extend(f for f in page.frames if f is not page.main_frame)
+        except Exception:
+            pass  # frame list unsettled; main document still scanned
+
+        for scope in scopes:
+            el = await self._scan_scope_for_queue_button(scope)
+            if el is not None:
+                return el
+        return None
+
+    async def _scan_scope_for_queue_button(self, scope) -> Optional[ElementHandle]:
+        """Scan one page-or-frame scope for a queue-entry button."""
+        # Akamai human-check interstitial: an unchecked "I'm not a robot"
+        # checkbox is a click-through step like a queue button (no puzzle
+        # solving — Akamai still decides from its own signals)
+        try:
+            content = (await scope.content())[:20000].lower()
+            if "not a robot" in content or "confirm you're a human" in content:
+                cb = await scope.query_selector("input[type='checkbox']")
+                if cb and await cb.is_visible() and not await cb.is_checked():
+                    return cb
+        except Exception:
+            pass  # scope content not readable; fall through to button scan
+
+        try:
+            candidates = await scope.query_selector_all(self.QUEUE_BUTTON_SELECTOR)
+        except Exception as e:
+            self.logger.debug(f"Queue button scan failed: {e}")
+            return None
+
+        for el in candidates:
+            try:
+                if not await el.is_visible():
+                    continue
+                try:
+                    if not await el.is_enabled():
+                        continue
+                except Exception:
+                    pass  # <a> has no enabled state; still clickable
+
+                text = ""
+                try:
+                    text = (await el.inner_text()).strip()
+                except Exception:
+                    text = ""
+                if not text:
+                    text = (await el.get_attribute("value")) or ""
+                if not text:
+                    continue  # icon-only buttons: don't guess-click
+                if self._matches_queue_entry(text):
+                    return el
+            except Exception:
+                continue  # stale element mid-load
+
+        return None
+
+    async def try_click_queue_button(self, page: Page) -> bool:
+        """Scan the page for a queue-entry button and click it if present.
+
+        Waiting rooms sometimes require an explicit click to join or advance;
+        this keeps the queue phase moving without a human watching the page.
+        Re-clicks of the same button are throttled to one per 5 seconds.
+
+        Args:
+            page: Playwright page instance
+
+        Returns:
+            True if a button was found and clicked
+        """
+        el = await self.find_queue_button(page)
+        if el is None:
+            return False
+
+        try:
+            text = (await el.inner_text()).strip()
+        except Exception:
+            text = "?"
+
+        # Throttle identical re-clicks (button can outlive a slow navigation)
+        if self._last_queue_click:
+            last_text, last_time = self._last_queue_click
+            if last_text == text and (time.monotonic() - last_time) < 5.0:
+                return False
+
+        self.logger.info(f"QUEUE BUTTON FOUND — clicking: {text!r}")
+        await take_screenshot(
+            page, "queue_button_found", self.config.behavior.screenshot_dir
+        )
+
+        try:
+            await el.scroll_into_view_if_needed()
+            await el.click(timeout=5000)
+        except Exception as e:
+            self.logger.warning(f"Queue button click failed: {e}")
+            return False
+
+        self._last_queue_click = (text, time.monotonic())
+        await take_screenshot(
+            page, "after_queue_click", self.config.behavior.screenshot_dir
+        )
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            pass  # SPA-style queues may not navigate; not an error
+        return True
 
     async def wait_for_sale_start(
         self,
@@ -88,10 +278,33 @@ class QueueHandler:
             self.logger.error("Invalid sale datetime format")
             return False
 
+        if sale_time.tzinfo is not None:
+            # Normalize to naive local time before comparing with datetime.now()
+            # (same normalization the watcher's scheduler applies)
+            sale_time = sale_time.astimezone().replace(tzinfo=None)
+
         self.logger.info(f"Waiting for sale to open at: {sale_time}")
 
-        # Navigate to event page
-        await page.goto(event_config.url, wait_until="networkidle")
+        # Navigate to event page. NB: domcontentloaded + settle, NOT
+        # networkidle — TTM pages keep background requests in flight and
+        # goto would time out (same as signin.php, seen live 2026-12-10)
+        resp = await page.goto(event_config.url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(3000)
+
+        # Transient edge hiccup: if we landed on a not-found page, reload once
+        content = (await page.content())[:20000].lower()
+        if (
+            (resp is not None and resp.status == 404)
+            or "page not found" in content
+            or "ไม่พบหน้าเว็บไซต์" in content
+        ):
+            self.logger.warning("Event page looked like a 404 — reloading once")
+            try:
+                await page.reload(wait_until="domcontentloaded")
+                await page.wait_for_timeout(3000)
+            except Exception:
+                pass
+
         await take_screenshot(page, "event_page", self.config.behavior.screenshot_dir)
 
         # Wait until sale time
@@ -112,13 +325,14 @@ class QueueHandler:
             self.logger.info("Starting active monitoring for buy button...")
 
         # Monitor for buy button with frequent refresh
-        return await self._monitor_for_buy_button(page, on_progress)
+        return await self._monitor_for_buy_button(page, on_progress, event_url=event_config.url)
 
     async def _monitor_for_buy_button(
         self,
         page: Page,
         on_progress: Optional[Callable] = None,
-        max_refreshes: int = 60,
+        max_refreshes: int = 300,
+        event_url: Optional[str] = None,
     ) -> bool:
         """Monitor event page for buy button to appear.
 
@@ -126,12 +340,31 @@ class QueueHandler:
             page: Playwright page instance
             on_progress: Optional callback for progress updates
             max_refreshes: Maximum number of page refreshes
+            event_url: Event URL to navigate back to — if the user detoured
+                (e.g. logging into the ticketing site in this window), return
+                here instead of reloading their current page
 
         Returns:
             True if buy button found
         """
         for i in range(max_refreshes):
             try:
+                # Redirected into the waiting room (Queue-it) — sale phase done
+                url = page.url.lower()
+                if any(p in url for p in self.QUEUE_URL_PATTERNS):
+                    self.logger.info("Redirected to queue waiting room!")
+                    if self.config.notification.sound_enabled:
+                        play_sound(self.config.notification.sound_file)
+                    return True
+
+                # Waiting-room pages may show a join button instead of a buy
+                # button at sale open
+                if await self.find_queue_button(page):
+                    self.logger.info("QUEUE ENTRY BUTTON found during sale monitoring!")
+                    if self.config.notification.sound_enabled:
+                        play_sound(self.config.notification.sound_file)
+                    return True
+
                 # Check for buy button
                 buy_button = await page.query_selector(self.SELECTORS["buy_button"])
 
@@ -172,7 +405,17 @@ class QueueHandler:
                 refresh_delay = min(2.0, 0.5 * (1.1 ** i))
                 await asyncio.sleep(refresh_delay)
 
-                await page.reload(wait_until="networkidle")
+                # domcontentloaded: networkidle can stall for seconds on a
+                # heavily loaded sale page and delay the next scan
+                if event_url and page.url.rstrip("/").split("?")[0] != event_url.rstrip("/").split("?")[0]:
+                    # user detoured (login etc.) — go back to the event page
+                    # instead of reloading their current page mid-action
+                    try:
+                        await page.goto(event_url, wait_until="domcontentloaded")
+                    except Exception:
+                        pass
+                else:
+                    await page.reload(wait_until="domcontentloaded")
                 await human_like_delay(page, min_ms=500, max_ms=1500)
 
             except Exception as e:
@@ -196,7 +439,10 @@ class QueueHandler:
         try:
             # Click buy button
             if not await safe_click(page, self.SELECTORS["buy_button"], timeout=10000):
-                raise QueueEntryError("Could not click buy button")
+                # No usable buy button — the page may already be showing a
+                # queue-entry state ("Join Queue" / "เข้าคิว" / "Continue")
+                if not await self.try_click_queue_button(page):
+                    raise QueueEntryError("Could not click buy button")
 
             await human_like_delay(page, min_ms=1000, max_ms=2000)
 
@@ -232,6 +478,11 @@ class QueueHandler:
             True if in queue
         """
         try:
+            # Queue-it waiting rooms: URL is authoritative
+            url = page.url.lower()
+            if any(p in url for p in self.QUEUE_URL_PATTERNS):
+                return True
+
             # Check for standard queue indicators
             queue_containers = [
                 self.SELECTORS["queue_container"],
@@ -294,10 +545,31 @@ class QueueHandler:
         check_interval = 2  # Seconds between checks
 
         while True:
+            if self._queue_start_time is None:
+                # Entered without a waiting room (straight-through path)
+                self._queue_start_time = datetime.now()
             elapsed = (datetime.now() - self._queue_start_time).total_seconds()
 
             if elapsed > max_wait_seconds:
                 raise QueueTimeoutError(f"Queue wait exceeded {max_wait_seconds}s")
+
+            # Actively click any queue-entry/advance button so the wait never
+            # stalls on a screen that needed one more click
+            if await self.try_click_queue_button(page):
+                await asyncio.sleep(2)
+                continue
+
+            # Ping the session keepalive during long waits — a session that
+            # expires while at the front of the queue is fatal
+            if time.monotonic() - self._last_keepalive >= self.KEEPALIVE_INTERVAL_S:
+                try:
+                    await page.evaluate(
+                        f"fetch('{self.KEEPALIVE_URL}', {{credentials: 'include'}})"
+                    )
+                    self._last_keepalive = time.monotonic()
+                    self.logger.debug("Session keepalive pinged")
+                except Exception:
+                    pass  # cross-origin failures are non-fatal here
 
             # Check if we're through the queue
             if not await self._detect_queue(page):
@@ -411,6 +683,7 @@ class QueueHandler:
                 page,
                 [
                     self.SELECTORS["ticket_selection"],
+                    "#tableseats, .seatuncheck",  # TTM booking seat map
                     "select[name*='ticket']",
                     ".seat-map",
                     ".ticket-list",

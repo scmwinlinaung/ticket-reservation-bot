@@ -153,6 +153,11 @@ class WatchScheduler:
         sale_time = parse_datetime(target.sale_datetime)
         if not sale_time:
             return
+        # now() below is naive local; normalize an explicit-offset sale time
+        # (e.g. "2026-09-23T10:00:00+07:00") to the same frame so comparison
+        # doesn't raise TypeError.
+        if sale_time.tzinfo is not None:
+            sale_time = sale_time.astimezone().replace(tzinfo=None)
 
         state = self.state.get(target.url)
         now = datetime.now()

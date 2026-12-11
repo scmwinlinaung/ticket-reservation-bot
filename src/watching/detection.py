@@ -11,6 +11,7 @@ most-trusted layer that fires wins.
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
 from src.watching.models import PageStatus
@@ -183,6 +184,13 @@ def _walk_for_events(data) -> List[dict]:
 # ---------------------------------------------------------------- layer 2
 
 def _detect_embedded_json(html: str, signals: List[str]) -> Optional[PageStatus]:
+    # Ticketmaster/LiveNation event pages embed the ticket offer window as
+    # validFromUtc/validToUtc; comparing against now is more trustworthy than
+    # keywords, which also match "ซื้อบัตร" in event *descriptions* pre-sale.
+    status = _detect_offer_window(html, signals)
+    if status is not None:
+        return status
+
     m = re.search(r'"availability"\s*:\s*"([^"]+)"', html)
     if m:
         mapped = _AVAILABILITY_MAP.get(_normalize_availability(m.group(1)))
@@ -204,6 +212,89 @@ def _detect_embedded_json(html: str, signals: List[str]) -> Optional[PageStatus]
         return PageStatus.SOLD_OUT if sold else PageStatus.ON_SALE
 
     return None
+
+
+def _detect_offer_window(html: str, signals: List[str]) -> Optional[PageStatus]:
+    """Classify by offer validity windows ("validFromUtc"/"validToUtc").
+
+    Pages can embed several windows (presale + general). A window fully in
+    the future -> NOT_ON_SALE; fully ended -> SALE_ENDED. An *active* window
+    alone is not proof tickets are purchasable: LNT event pages carry a
+    coarse window that starts before the announced on-sale time, and the
+    announcement text links the buy URL too. So active requires a visible
+    purchase CTA (anchor to a TM purchase URL with buy-ish text); without
+    one the honest answer is UNKNOWN. Absent/unparseable windows -> None so
+    later layers decide.
+    """
+    pairs = re.findall(
+        # Quotes may be backslash-escaped when the JSON is embedded in a JS
+        # string (TM/LN do exactly that on their event pages).
+        r'\\*"validFromUtc\\*"\s*:\s*\\*"([^"\\]+)\\*"[^}]*?'
+        r'\\*"validToUtc\\*"\s*:\s*\\*"([^"\\]+)\\*"',
+        html,
+    )
+    if not pairs:
+        return None
+
+    from dateutil import parser
+
+    now = datetime.now(timezone.utc)
+    windows = []
+    for start_s, end_s in pairs:
+        try:
+            start = parser.isoparse(start_s)
+            end = parser.isoparse(end_s)
+        except (ValueError, TypeError):
+            continue
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        windows.append((start, end))
+    if not windows:
+        return None
+
+    window_str = ";".join(f"{s.isoformat()}..{e.isoformat()}" for s, e in windows)
+    if any(s <= now <= e for s, e in windows):
+        if _has_purchase_cta(html):
+            signals.append(f"json:offer_window=active+cta [{window_str}]")
+            return PageStatus.ON_SALE
+        signals.append(f"json:offer_window=active, no purchase CTA visible [{window_str}]")
+        return PageStatus.UNKNOWN
+    future = sorted(s for s, _ in windows if s > now)
+    if future:
+        signals.append(f"json:offer_window=upcoming from {future[0].isoformat()}")
+        return PageStatus.NOT_ON_SALE
+    signals.append(f"json:offer_window=ended [{window_str}]")
+    return PageStatus.SALE_ENDED
+
+
+# Text that means "this link buys tickets" (anchor text, not description prose).
+_CTA_TEXT_RE = re.compile(
+    r"buy\s+(tickets|now)|get\s+tickets|see\s+tickets|view\s+tickets"
+    r"|find\s+tickets|book\s+(now|tickets)|tickets?\s+(here|on\s+sale)"
+    r"|ซื้อบัตร|จองบัตร",
+    re.IGNORECASE,
+)
+# Link text that is just a shortened/bare URL (announcement style, present
+# before the sale opens) — never counts as a CTA.
+_CTA_NON_TEXT_RE = re.compile(r"bit\.ly|https?://|www\.|ticketmaster", re.IGNORECASE)
+
+
+def _has_purchase_cta(html: str) -> bool:
+    for m in re.finditer(
+        r"<a\b[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", html, re.IGNORECASE | re.DOTALL
+    ):
+        href, inner = m.group(1), m.group(2)
+        text = _visible_text(inner).strip()
+        if not text or _CTA_NON_TEXT_RE.search(text):
+            continue
+        purchase_href = re.search(
+            r"ticketmaster\.[a-z.]+/(event|activity|purchase)|/(event|purchase)/\d", href, re.IGNORECASE
+        )
+        if purchase_href and _CTA_TEXT_RE.search(text):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- layer 3
